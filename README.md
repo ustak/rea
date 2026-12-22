@@ -123,6 +123,43 @@ Used REA on something interesting? Share it in an
 [pull request](https://github.com/morluto/rea/pulls) with the target, your
 question, and what you found.
 
+### Local tool environment (this workspace)
+
+A set of reverse-engineering and runtime tools is pre-installed under
+`.tools/` at the workspace root. The table below lists what is present and
+its readiness for REA workflows. Items marked "not installed" may be needed
+for specific targets but are not required for the native PE / Ghidra workflow
+described in this document.
+
+| Path | Tool | Version | REA role | Status |
+| --- | --- | --- | --- | --- |
+| `.tools/node-v24.22.1-win-x64/` | Node.js + npm | 24.22.1 / 11.19.1 | REA runtime and CLI | Installed |
+| `.tools/node-v24.22.1-win-x64/node_modules/rea-agents/` | rea-agents | 6.9.0 | REA CLI and MCP server | Installed (global) |
+| `.tools/engines/ghidra/ghidra_12.1.4_PUBLIC/` | Ghidra | 12.1.4 | Native binary analysis provider (PE x86-64) | Installed, `rea doctor` verified |
+| `.tools/engines/jdk21/jdk-21.0.13+9/` | Eclipse Temurin JDK | 21.0.13 LTS | JVM for Ghidra headless | Installed |
+| `.tools/engines/py314/` | Python (embeddable) | 3.14.9 | Auxiliary scripts (pwntools, Frida, etc.) | Installed (minimal embeddable) |
+| `.tools/pycdc-rapid/` | pycdc / pycdas | — | Python `.pyc` decompiler / disassembler | Installed (standalone) |
+| `.tools/prebuilds/frida-v17.23.2-napi-v8-win32-x64.tar.gz` | Frida prebuilt | 17.23.2 | Native add-on prebuild for Frida bridge | Prebuilt archive present |
+| `.tools/rea-tarball/rea-agents-6.8.0.tgz` | rea-agents tarball | 6.8.0 | Offline install archive | Archived (newer 6.9.0 installed) |
+| — | Hopper | — | Native binary analysis provider | **Not installed** (optional; Ghidra used instead) |
+| — | IDA Pro | — | Native binary analysis provider | **Not installed** (optional; Ghidra used instead) |
+| — | JADX | — | Android APK decompiler | **Not installed** (optional; not needed for PE targets) |
+| — | Kuna | — | Native decompiler | **Not installed** (optional) |
+
+User-level environment variables configured for REA:
+
+```powershell
+$env:GHIDRA_INSTALL_DIR = "D:\Documents\My_Project_Test\.tools\engines\ghidra\ghidra_12.1.4_PUBLIC"
+$env:JAVA_HOME          = "D:\Documents\My_Project_Test\.tools\engines\jdk21\jdk-21.0.13+9"
+$env:REA_ANALYSIS_PROVIDER = "ghidra"
+```
+
+These are set permanently via `[Environment]::SetEnvironmentVariable(..., 'User')`
+and are available in new terminal sessions. For large PE binaries (≥ 5 MB),
+also set `REA_GHIDRA_STARTUP_TIMEOUT_MS` above the 600 000 ms default and
+consider `REA_GHIDRA_DISABLED_ANALYZERS=WindowsResourceReference` to reduce
+analysis time.
+
 ## How REA works
 
 Give your agent a specific target and question, such as which module sends a
