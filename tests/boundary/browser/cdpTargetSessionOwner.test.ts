@@ -1,8 +1,10 @@
+import { listenOnLoopback } from "../../support/listenOnLoopback.js";
 import { createServer } from "node:http";
 import type { Duplex } from "node:stream";
 
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket } from "ws";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { createDeferred } from "../../fixtures/deferred.js";
 import { phaseArrival, phaseGate } from "../../support/lifecycleHarness.js";
 
 import { CdpTargetSessionOwner } from "../../../src/browser/CdpTargetSessionOwner.js";
@@ -23,19 +25,13 @@ it.each(["connect", "acquireBrowserSocket"] as const)(
   async (method) => {
     const owner = new CdpTargetSessionOwner();
     await owner.close();
-    const endpoint = "ws://127.0.0.1:9/devtools/browser/closed";
+    const browser = await startFakeCdpBrowser();
+    onTestFinished(() => browser.close());
+    const endpoint = browser.browserWebSocketUrl;
     const failure = await (
       method === "connect"
         ? owner.connect(endpoint, "inspect_web_page", {}, "not-acquired")
-        : owner.acquireBrowserSocket(
-            endpoint,
-            "inspect_web_page",
-            {},
-            {
-              commandTimeoutMs: 100,
-              handshakeTimeoutMs: 100,
-            },
-          )
+        : owner.acquireBrowserSocket(endpoint, "inspect_web_page", {}, 100)
     ).catch((cause: unknown) => cause);
     expect(failure).toBeInstanceOf(AnalysisCapabilityUnavailableError);
     expect(failure).toMatchObject({
@@ -45,67 +41,157 @@ it.each(["connect", "acquireBrowserSocket"] as const)(
       cleanupResources: [],
     });
     await owner.close();
+    expect(browser.openedConnectionCount()).toBe(0);
   },
 );
 
-it("joins a late owned handshake and waits for its active operation", async () => {
-  const http = createServer();
-  const webSockets = new WebSocketServer({ noServer: true });
-  let port = 0;
-  const lateUpgrade = phaseGate();
-  http.on("upgrade", (request, socket, head) => {
-    void lateUpgrade
-      .hold()
-      .then(() =>
-        webSockets.handleUpgrade(request, socket, head, (webSocket) =>
-          webSockets.emit("connection", webSocket, request),
-        ),
-      );
-  });
-  await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
-  const address = http.address();
-  if (address === null || typeof address === "string")
-    throw new Error("Fixture did not bind a TCP port");
-  port = address.port;
+it("shares one socket when another discovery starts as the handshake returns", async () => {
+  const browser = await startFakeCdpBrowser();
   const owner = new CdpTargetSessionOwner();
-  let connecting: Promise<CdpConnection> | undefined;
-  onTestFinished(async () => {
-    lateUpgrade.release();
-    if (connecting !== undefined) {
-      const pendingConnection = await connecting;
-      await owner.finish(pendingConnection);
+  const url = browser.browserWebSocketUrl;
+  const discover = async () => {
+    const connection = await owner.acquireBrowserSocket(
+      url,
+      "list_browser_targets",
+      {},
+      5_000,
+    );
+    try {
+      const inventory = await connection.send("Target.getTargets");
+      owner.admitBrowserSocket(url, connection);
+      return inventory;
+    } finally {
+      await owner.releaseBrowserSocket(connection);
     }
+  };
+  const connect = owner.connect.bind(owner);
+  const peer = createDeferred<Awaited<ReturnType<typeof discover>>>();
+  const dial = vi
+    .spyOn(owner, "connect")
+    .mockImplementationOnce(async (...args) => {
+      const connection = await connect(...args);
+      void discover().then(peer.resolve, peer.reject);
+      return connection;
+    });
+  onTestFinished(async () => {
+    dial.mockRestore();
     await owner.close();
-    await new Promise<void>((resolve, reject) =>
-      webSockets.close((cause) => (cause ? reject(cause) : resolve())),
-    );
-    await new Promise<void>((resolve, reject) =>
-      http.close((cause) => (cause ? reject(cause) : resolve())),
-    );
+    await browser.close();
   });
 
-  connecting = owner.connect(
-    `ws://127.0.0.1:${String(port)}/devtools/browser/late`,
+  const replies = await Promise.all([discover(), peer.promise]);
+  for (const reply of replies)
+    expect(reply.targetInfos).toContainEqual(
+      expect.objectContaining({ targetId: "allowed-page" }),
+    );
+  expect(browser.openedConnectionCount()).toBe(1);
+  expect(browser.activeConnectionCount()).toBe(1);
+  await owner.close();
+  await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
+});
+
+it("joins a late owned handshake and waits for its active operation", async () => {
+  const lateUpgrade = phaseGate<string>();
+  const browser = await startFakeCdpBrowser({ handshakeGate: lateUpgrade });
+  const owner = new CdpTargetSessionOwner();
+  const connecting = owner.connect(
+    browser.browserWebSocketUrl,
     "inspect_web_page",
     {},
     "late-handshake",
   );
+  onTestFinished(async () => {
+    lateUpgrade.release();
+    try {
+      const connection = await connecting;
+      await owner.finish(connection);
+    } finally {
+      await owner.close();
+      await browser.close();
+    }
+  });
+
   await lateUpgrade.reached(connecting, "late WebSocket upgrade");
   const closing = owner.close();
-  let closed = false;
-  void closing.then(() => {
-    closed = true;
-  });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(closed).toBe(false);
+  const response = connecting.then((connection) =>
+    connection.send("Target.getTargets"),
+  );
+  const first = Promise.race([closing, response]);
   lateUpgrade.release();
-  const connection = await connecting;
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(closed).toBe(false);
-  await owner.finish(connection);
+  await expect(first).resolves.toMatchObject({
+    targetInfos: expect.arrayContaining([
+      expect.objectContaining({ targetId: "allowed-page" }),
+    ]),
+  });
+  await owner.finish(await connecting);
   await closing;
-  await waitFor(() => expect(webSockets.clients.size).toBe(0));
+  expect(browser.openedConnectionCount()).toBe(1);
+  await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
 });
+
+it.each(["success", "failure"] as const)(
+  "joins concurrent finishes through child cleanup %s",
+  async (outcome) => {
+    const browser = await startFakeCdpBrowser();
+    const owner = new CdpTargetSessionOwner();
+    const child = phaseGate();
+    onTestFinished(async () => {
+      child.release();
+      await owner.close();
+      await browser.close();
+    });
+    const connection = await owner.connect(
+      browser.browserWebSocketUrl,
+      "inspect_web_page",
+      {},
+      "finishing-session",
+    );
+    const cleanup = vi.fn(async () => {
+      await child.hold();
+      if (outcome === "failure") throw new Error("child cleanup failed");
+    });
+    const first = owner.finish(connection, cleanup);
+    await child.reached(first, "child cleanup");
+    const second = owner.finish(
+      connection.withOperation("inspect_web_page", 1_000),
+      cleanup,
+    );
+    const duringCleanup =
+      outcome === "success" ? owner.close() : owner.retryPending();
+    const finished = Promise.allSettled([first, second, duringCleanup]);
+    try {
+      const inventory = await connection.send("Target.getTargets");
+      expect(inventory.targetInfos).toContainEqual(
+        expect.objectContaining({ targetId: "allowed-page" }),
+      );
+    } finally {
+      child.release();
+    }
+    const [original, joined, concurrent] = await finished;
+    expect(concurrent.status).toBe("fulfilled");
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    if (outcome === "failure") {
+      if (original.status !== "rejected" || joined.status !== "rejected")
+        throw new Error("Both finishes must report the child failure");
+      if (!(original.reason instanceof ProviderCleanupError))
+        throw new Error("Expected a typed cleanup failure");
+      expect(joined.reason).toBe(original.reason);
+      expect(original.reason).toMatchObject({
+        cleanupIncomplete: true,
+        cleanupResources: ["finishing-session"],
+      });
+      await owner.retryPending();
+      expect(original.reason.cleanupIncomplete).toBe(false);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    } else {
+      expect([original.status, joined.status]).toEqual([
+        "fulfilled",
+        "fulfilled",
+      ]);
+    }
+    await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
+  },
+);
 
 it("retries only the failed transport and does not repeat successful child cleanup", async () => {
   const browser = await startFakeCdpBrowser();
@@ -347,14 +433,13 @@ it.each(["upgrade rejection", "last waiter cancellation"] as const)(
     http.on("upgrade", (_request, socket) => {
       upgrades += 1;
       sockets.add(socket);
+      socket.resume();
+      socket.once("end", () => socket.destroy());
       socket.on("close", () => sockets.delete(socket));
       socket.on("error", () => undefined);
       upgrade.arrive(socket);
     });
-    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
-    const address = http.address();
-    if (address === null || typeof address === "string")
-      throw new Error("Fixture did not bind a TCP port");
+    const address = await listenOnLoopback(http);
 
     const owner = new CdpTargetSessionOwner();
     const originalClose = CdpConnection.prototype.close;
@@ -371,7 +456,6 @@ it.each(["upgrade rejection", "last waiter cancellation"] as const)(
       { controller: new AbortController(), operation: "list_browser_targets" },
       { controller: new AbortController(), operation: "inspect_web_page" },
     ] as const;
-    const limits = { commandTimeoutMs: 5_000, handshakeTimeoutMs: 5_000 };
     const url = `ws://127.0.0.1:${String(address.port)}/devtools/browser/cold`;
     callers[0].controller.signal.addEventListener("abort", (event) => {
       event.stopImmediatePropagation();
@@ -381,7 +465,7 @@ it.each(["upgrade rejection", "last waiter cancellation"] as const)(
         url,
         operation,
         { signal: controller.signal },
-        limits,
+        5_000,
       ),
     );
     const outcomes = pending.map((request) =>
@@ -452,6 +536,6 @@ it.each(["upgrade rejection", "last waiter cancellation"] as const)(
     await owner.retryPending();
     for (const failure of failures)
       expect(failure.cleanupIncomplete).toBe(false);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await waitFor(() => expect(sockets.size).toBe(0));
   },
 );
