@@ -131,20 +131,20 @@ its readiness for REA workflows. Items marked "not installed" may be needed
 for specific targets but are not required for the native PE / Ghidra workflow
 described in this document.
 
-| Path | Tool | Version | REA role | Status |
-| --- | --- | --- | --- | --- |
-| `.tools/node-v24.22.1-win-x64/` | Node.js + npm | 24.22.1 / 11.19.1 | REA runtime and CLI | Installed |
-| `.tools/node-v24.22.1-win-x64/node_modules/rea-agents/` | rea-agents | 6.9.0 | REA CLI and MCP server | Installed (global) |
-| `.tools/engines/ghidra/ghidra_12.1.4_PUBLIC/` | Ghidra | 12.1.4 | Native binary analysis provider (PE x86-64) | Installed, `rea doctor` verified |
-| `.tools/engines/jdk21/jdk-21.0.13+9/` | Eclipse Temurin JDK | 21.0.13 LTS | JVM for Ghidra headless | Installed |
-| `.tools/engines/py314/` | Python (embeddable) | 3.14.9 | Auxiliary scripts (pwntools, Frida, etc.) | Installed (minimal embeddable) |
-| `.tools/pycdc-rapid/` | pycdc / pycdas | — | Python `.pyc` decompiler / disassembler | Installed (standalone) |
-| `.tools/prebuilds/frida-v17.23.2-napi-v8-win32-x64.tar.gz` | Frida prebuilt | 17.23.2 | Native add-on prebuild for Frida bridge | Prebuilt archive present |
-| `.tools/rea-tarball/rea-agents-6.8.0.tgz` | rea-agents tarball | 6.8.0 | Offline install archive | Archived (newer 6.9.0 installed) |
-| — | Hopper | — | Native binary analysis provider | **Not installed** (optional; Ghidra used instead) |
-| — | IDA Pro | — | Native binary analysis provider | **Not installed** (optional; Ghidra used instead) |
-| — | JADX | — | Android APK decompiler | **Not installed** (optional; not needed for PE targets) |
-| — | Kuna | — | Native decompiler | **Not installed** (optional) |
+| Path                                                       | Tool                | Version           | REA role                                    | Status                                                  |
+| ---------------------------------------------------------- | ------------------- | ----------------- | ------------------------------------------- | ------------------------------------------------------- |
+| `.tools/node-v24.22.1-win-x64/`                            | Node.js + npm       | 24.22.1 / 11.19.1 | REA runtime and CLI                         | Installed                                               |
+| `.tools/node-v24.22.1-win-x64/node_modules/rea-agents/`    | rea-agents          | 6.9.0             | REA CLI and MCP server                      | Installed (global)                                      |
+| `.tools/engines/ghidra/ghidra_12.1.4_PUBLIC/`              | Ghidra              | 12.1.4            | Native binary analysis provider (PE x86-64) | Installed, `rea doctor` verified                        |
+| `.tools/engines/jdk21/jdk-21.0.13+9/`                      | Eclipse Temurin JDK | 21.0.13 LTS       | JVM for Ghidra headless                     | Installed                                               |
+| `.tools/engines/py314/`                                    | Python (embeddable) | 3.14.9            | Auxiliary scripts (pwntools, Frida, etc.)   | Installed (minimal embeddable)                          |
+| `.tools/pycdc-rapid/`                                      | pycdc / pycdas      | —                 | Python `.pyc` decompiler / disassembler     | Installed (standalone)                                  |
+| `.tools/prebuilds/frida-v17.23.2-napi-v8-win32-x64.tar.gz` | Frida prebuilt      | 17.23.2           | Native add-on prebuild for Frida bridge     | Prebuilt archive present                                |
+| `.tools/rea-tarball/rea-agents-6.8.0.tgz`                  | rea-agents tarball  | 6.8.0             | Offline install archive                     | Archived (newer 6.9.0 installed)                        |
+| —                                                          | Hopper              | —                 | Native binary analysis provider             | **Not installed** (optional; Ghidra used instead)       |
+| —                                                          | IDA Pro             | —                 | Native binary analysis provider             | **Not installed** (optional; Ghidra used instead)       |
+| —                                                          | JADX                | —                 | Android APK decompiler                      | **Not installed** (optional; not needed for PE targets) |
+| —                                                          | Kuna                | —                 | Native decompiler                           | **Not installed** (optional)                            |
 
 User-level environment variables configured for REA:
 
@@ -159,6 +159,27 @@ and are available in new terminal sessions. For large PE binaries (≥ 5 MB),
 also set `REA_GHIDRA_STARTUP_TIMEOUT_MS` above the 600 000 ms default and
 consider `REA_GHIDRA_DISABLED_ANALYZERS=WindowsResourceReference` to reduce
 analysis time.
+
+### 反编译临时目录约定（本工作区，强制）
+
+所有 Ghidra 项目、反编译输出（`.c`/`.txt`/日志）、探针输出等临时产物，统一放在：
+
+```text
+D:\Documents\My_Project_Test\_reverse_tmp\<项目或目标名>\
+├── ghidra_proj\        # Ghidra 分析工程
+├── ghidra_out\         # DecompSpecific/DecompContaining 等脚本输出
+└── logs\               # analyzeHeadless/导入日志
+```
+
+规则：
+
+- **禁止**在 `D:\Documents\My_Project_Test` 根目录新建 `ghidra_out_*`、`ghidra_projects_*` 等反编译临时目录。
+- **禁止**把 Ghidra 工程、反编译 `.c` 导出或临时日志放进 `rea` 仓库、项目仓库或工作区根的未跟踪目录。
+- 调用 `analyzeHeadless` 时必须显式指定工程目录和输出目录，例如：
+  `analyzeHeadless "D:\Documents\My_Project_Test\_reverse_tmp\<task>\ghidra_proj" <ProjName> ...`
+  反编译脚本的输出参数必须显式指向 `...\_reverse_tmp\<task>\ghidra_out`。
+- 任务完成或结论归档到项目 `docs/reverse/` 后，删除 `_reverse_tmp\<task>\` 下的临时产物；不要长期保留整个 Ghidra project。
+- 如需复用脚本，统一放在 `D:\Documents\My_Project_Test\ghidra_scripts\`（不要散落到各任务目录）；脚本参数中的输出目录默认走上述 `ghidra_out`。
 
 ## How REA works
 
